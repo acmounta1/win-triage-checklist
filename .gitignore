@@ -1,0 +1,22 @@
+# Triage output directory and all generated reports
+TriageOutput/
+**/TriageOutput/
+
+# Generated evidence / report files
+*.csv
+*.json
+*.txt
+
+# Keep intentional documentation
+!README.md
+!CHANGELOG.md
+!LICENSE
+
+# OS / editor noise
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
