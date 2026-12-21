@@ -1,0 +1,1530 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Read-only live-host triage collector for Windows (SOC L2 / DFIR-aware).
+
+.DESCRIPTION
+    Invoke-WinHostTriage.ps1 takes a point-in-time snapshot of a Windows host for
+    incident investigation and writes timestamped CSV, JSON, TXT and a self-contained
+    HTML report into .\TriageOutput.
+
+    READ-ONLY BY DESIGN. The script does NOT modify registry keys, start/stop services,
+    kill processes, or change firewall / antivirus settings. The only writes it performs
+    are the report files in -OutputPath. Use removable / external media for -OutputPath
+    when host integrity is in doubt.
+
+    Categories collected:
+      Accounts          Local Administrators + local user account hygiene
+      Files             Large files and recently modified files in System32 (time-boxed)
+      Hidden Files      Optional hidden-file discovery (-IncludeHiddenScan, time-boxed)
+      Persistence       Run / RunOnce / RunOnceEx keys + Startup folders
+      Processes         Running processes (path, parent, command line, SHA256)
+      Services          Installed services (path hygiene, unquoted paths, signatures)
+      Network           Shares, SMB/NetBIOS sessions, net use, NetBIOS, TCP/UDP snapshot
+      Audit Readiness   Which audit policies / log settings back the Event IDs below
+      Event Logs        4688 4697 4698 4657 7034 7035 7036 7040 1001 (+ 1102 / 104 log-clear)
+
+    Severity model: Critical, Warning, Unknown, Info, OK. "Unknown" means the script could
+    not determine the answer (access denied, auditing off, tool missing). It is NOT "safe".
+
+.PARAMETER OutputPath
+    Output folder (default .\TriageOutput). Created if missing.
+
+.PARAMETER LargeFileThresholdMB
+    Size threshold for the large-file check in System32 (default 5).
+
+.PARAMETER RecentDays
+    Look-back window for "recently modified" files in System32 (default 7).
+
+.PARAMETER EventLookbackDays
+    Look-back window for event log pulls (default 7).
+
+.PARAMETER MaxEventsPerId
+    Maximum events pulled per Event ID (default 100).
+
+.PARAMETER MaxProcessCreationEvents
+    Maximum 4688 events inspected (default 1000). Only suspicious ones are listed.
+
+.PARAMETER MaxFileResults
+    Maximum rows listed per file/hidden-file check (default 200).
+
+.PARAMETER FileScanTimeoutSeconds
+    Hard time box for the System32 enumeration (default 60).
+
+.PARAMETER RecurseSystem32
+    Recurse into System32 subfolders (time-boxed). Default is top level only.
+
+.PARAMETER IncludeHiddenScan
+    Enable hidden-file/folder discovery (equivalent to `dir /a:h /s`, implemented with
+    bounded .NET enumeration and per-folder error handling).
+
+.PARAMETER HiddenScanPath
+    Override the default hidden-scan roots (all recursed, each time-boxed).
+
+.PARAMETER HiddenScanTimeoutSeconds
+    Time box per hidden-scan root (default 45).
+
+.PARAMETER SkipFileScan
+    Skip the Files and Hidden Files categories.
+
+.PARAMETER SkipEventLogs
+    Skip the Audit Readiness and Event Logs categories.
+
+.PARAMETER SkipHashes
+    Skip SHA256 hashing and Authenticode signature checks (faster, less evidence).
+
+.EXAMPLE
+    .\Invoke-WinHostTriage.ps1
+
+.EXAMPLE
+    .\Invoke-WinHostTriage.ps1 -IncludeHiddenScan -LargeFileThresholdMB 20 -EventLookbackDays 14 -OutputPath E:\Triage
+
+.NOTES
+    Project : win-triage-checklist  (companion to win-soc-baseline)
+    License : MIT
+    Target  : Windows PowerShell 5.1, no external modules, no internet access required.
+    Run from an elevated prompt for full visibility. Non-elevated runs still work but
+    report "Unknown" where Windows denies access (Security log, auditpol, net session...).
+#>
+[CmdletBinding()]
+param(
+    [string]$OutputPath = '.\TriageOutput',
+    [ValidateRange(1, 102400)][int]$LargeFileThresholdMB = 5,
+    [ValidateRange(1, 3650)][int]$RecentDays = 7,
+    [ValidateRange(1, 365)][int]$EventLookbackDays = 7,
+    [ValidateRange(1, 5000)][int]$MaxEventsPerId = 100,
+    [ValidateRange(1, 50000)][int]$MaxProcessCreationEvents = 1000,
+    [ValidateRange(10, 5000)][int]$MaxFileResults = 200,
+    [ValidateRange(5, 900)][int]$FileScanTimeoutSeconds = 60,
+    [switch]$RecurseSystem32,
+    [switch]$IncludeHiddenScan,
+    [string[]]$HiddenScanPath,
+    [ValidateRange(5, 900)][int]$HiddenScanTimeoutSeconds = 45,
+    [switch]$SkipFileScan,
+    [switch]$SkipEventLogs,
+    [switch]$SkipHashes
+)
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+
+# ----------------------------------------------------------------------------
+# Globals
+# ----------------------------------------------------------------------------
+$script:ToolName      = 'Invoke-WinHostTriage'
+$script:ToolVersion   = '1.0.0'
+$script:Findings      = New-Object System.Collections.Generic.List[object]
+$script:StartTime     = Get-Date
+$script:Computer      = $env:COMPUTERNAME
+$script:Stamp         = $script:StartTime.ToString('yyyyMMdd_HHmmss')
+$script:SeverityOrder = @{ Critical = 0; Warning = 1; Unknown = 2; Info = 3; OK = 4 }
+$script:SeverityList  = @('Critical', 'Warning', 'Unknown', 'OK', 'Info')
+$script:CategoryOrder = @('Accounts', 'Files', 'Hidden Files', 'Persistence', 'Processes',
+                          'Services', 'Network', 'Audit Readiness', 'Event Logs')
+$script:ProcMap       = @{}
+$script:AuditState    = @{}
+$script:CmdLineAudit  = $null
+$script:SigBudget     = 0
+$script:HashBudget    = 0
+
+$script:CriticalCmdRx = '(?i)(\s-e(nc|ncodedcommand)?\s+[A-Za-z0-9+/=]{20,}|frombase64string|downloadstring|downloadfile|invoke-expression|\biex\s*[\(\s]|net\.webclient|certutil(\.exe)?\s.*-urlcache|bitsadmin(\.exe)?\s.*/transfer|mshta(\.exe)?\s+(https?:|vbscript:|javascript:)|regsvr32(\.exe)?\s.*/i:https?:|vssadmin(\.exe)?\s+delete\s+shadows|wevtutil(\.exe)?\s+cl\b)'
+$script:WarnCmdRx     = '(?i)(powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|cmd(\.exe)?\s+/[ck]|wmic|schtasks|installutil|msbuild|\.vbs\b|\.vbe\b|\.js\b|\.hta\b|\.bat\b|\.cmd\b|-w(indowstyle)?\s+hidden|-nop\b|bypass|https?://|\\\\[^\\]+\\)'
+$script:ExecExtRx     = '(?i)\.(exe|dll|sys|scr|com|cpl|ocx|drv)$'
+$script:ScriptExtRx   = '(?i)\.(ps1|psm1|bat|cmd|vbs|vbe|js|jse|wsf|wsh|hta|jar|py|lnk)$'
+
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
+function HE {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    return [System.Net.WebUtility]::HtmlEncode([string]$Value)
+}
+
+function HEBr {
+    param($Value)
+    $enc = HE $Value
+    return ($enc -replace "`r?`n", '<br>')
+}
+
+function Limit-Text {
+    param([string]$Text, [int]$Max = 8000)
+    if ($null -eq $Text) { return '' }
+    if ($Text.Length -le $Max) { return $Text }
+    return ($Text.Substring(0, $Max) + ' ...[truncated]')
+}
+
+function Test-Elevated {
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $p  = New-Object Security.Principal.WindowsPrincipal($id)
+        return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch { return $false }
+}
+
+function Add-Finding {
+    param(
+        [Parameter(Mandatory)][string]$Category,
+        [Parameter(Mandatory)][ValidateSet('Critical', 'Warning', 'Unknown', 'OK', 'Info')][string]$Severity,
+        [Parameter(Mandatory)][string]$Check,
+        [string]$Subject = '',
+        [string]$Detail = '',
+        [string]$Evidence = ''
+    )
+    $script:Findings.Add([pscustomobject][ordered]@{
+        Category  = $Category
+        Severity  = $Severity
+        Check     = $Check
+        Subject   = (Limit-Text $Subject 1000)
+        Detail    = (Limit-Text $Detail)
+        Evidence  = (Limit-Text $Evidence 2000)
+        Collected = (Get-Date).ToString('s')
+    })
+}
+
+function Get-MaxSeverity {
+    param([string]$A, [string]$B)
+    if ($script:SeverityOrder[$A] -le $script:SeverityOrder[$B]) { return $A }
+    return $B
+}
+
+function Invoke-Native {
+    # Runs a built-in System32 binary by full path (avoids PATH hijacking). Read-only usage only.
+    param([Parameter(Mandatory)][string]$Exe, [string[]]$Arguments = @())
+    $full = Join-Path (Join-Path $env:SystemRoot 'System32') $Exe
+    if (-not (Test-Path -LiteralPath $full)) {
+        return [pscustomobject]@{ ExitCode = -1; Lines = @("Not found: $full") }
+    }
+    $out = & $full @Arguments 2>&1 | ForEach-Object { "$_" }
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Lines = @($out) }
+}
+
+function Get-NetTableRows {
+    # Returns the data rows of a `net ...` table (after the dashed line, minus the footer).
+    param([string[]]$Lines)
+    $idx = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match '^-{3,}\s*$') { $idx = $i; break }
+    }
+    if ($idx -lt 0) { return @() }
+    $rows = @($Lines[($idx + 1)..($Lines.Count - 1)] | Where-Object { $_ -and $_.Trim() })
+    if ($rows.Count -gt 0) { $rows = @($rows | Select-Object -First ($rows.Count - 1)) }
+    return $rows
+}
+
+function Test-UserWritablePath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if ($Path -match '(?i)\\ProgramData\\Microsoft\\(Windows Defender|Windows Security Health)\\') { return $false }
+    return ($Path -match '(?i)\\(AppData|Temp|Downloads|Users\\Public|ProgramData|\$Recycle\.Bin|Windows\\Temp|Windows\\Tasks|Windows\\Debug|PerfLogs)\\')
+}
+
+function Get-ExePathFromCommand {
+    param([string]$Command)
+    if ([string]::IsNullOrWhiteSpace($Command)) { return $null }
+    $c = [Environment]::ExpandEnvironmentVariables($Command.Trim())
+    if ($c.StartsWith('"')) {
+        $end = $c.IndexOf('"', 1)
+        if ($end -gt 1) { return $c.Substring(1, $end - 1) }
+    }
+    if ($c -match '(?i)^(.+?\.(exe|com|bat|cmd|ps1|vbs|js|scr|dll|sys|cpl|msi))(\s|$)') { return $Matches[1] }
+    return ($c -split '\s+')[0]
+}
+
+function Get-CommandRisk {
+    param([string]$Command, [switch]$IncludeScriptHosts)
+    if ([string]::IsNullOrWhiteSpace($Command)) { return @{ Severity = 'Unknown'; Reason = 'empty command' } }
+    if ($Command -match $script:CriticalCmdRx) {
+        return @{ Severity = 'Critical'; Reason = 'encoded / download-cradle / destructive pattern in command' }
+    }
+    if ($IncludeScriptHosts -and $Command -match $script:WarnCmdRx) {
+        return @{ Severity = 'Warning'; Reason = 'script host / LOLBin / remote reference in command' }
+    }
+    return @{ Severity = 'OK'; Reason = '' }
+}
+
+function Get-SigSummary {
+    param([string]$Path)
+    try {
+        $s = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        $subj = ''
+        if ($s.SignerCertificate) { $subj = $s.SignerCertificate.Subject }
+        return @{ Status = [string]$s.Status; Signer = $subj }
+    }
+    catch { return @{ Status = 'Error'; Signer = $_.Exception.Message } }
+}
+
+function Get-Sha256Safe {
+    param([string]$Path)
+    try { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash }
+    catch { return '' }
+}
+
+function Test-PrivateOrLocalIP {
+    param([string]$Ip)
+    if ([string]::IsNullOrWhiteSpace($Ip)) { return $true }
+    if (@('0.0.0.0', '::', '::1', '127.0.0.1', '*') -contains $Ip) { return $true }
+    if ($Ip -match '^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)') { return $true }
+    if ($Ip -match '(?i)^(fe80:|fc|fd|::ffff:(10\.|127\.|192\.168\.))') { return $true }
+    return $false
+}
+
+function Get-ProcInfoByPid {
+    param([int]$ProcId)
+    if ($script:ProcMap -and $script:ProcMap.ContainsKey($ProcId)) {
+        $p = $script:ProcMap[$ProcId]
+        return @{ Name = [string]$p.Name; Path = [string]$p.ExecutablePath }
+    }
+    return @{ Name = '?'; Path = '' }
+}
+
+function Invoke-Module {
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][scriptblock]$Body)
+    Write-Host ("[*] {0} ..." -f $Name) -ForegroundColor Cyan
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try { & $Body }
+    catch {
+        Add-Finding -Category $Name -Severity 'Unknown' -Check 'Module error' -Subject $Name `
+            -Detail ("Collection failed: " + $_.Exception.Message)
+    }
+    Write-Host ("    done in {0:N1}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
+}
+
+# ----------------------------------------------------------------------------
+# Module: Accounts
+# ----------------------------------------------------------------------------
+function Invoke-AccountsModule {
+    $cat = 'Accounts'
+    $adminSid = 'S-1-5-32-544'
+    $members = $null
+    try { $members = @(Get-LocalGroupMember -SID $adminSid -ErrorAction Stop) }
+    catch { $members = $null }
+
+    if ($null -ne $members) {
+        foreach ($m in $members) {
+            $sidStr = ''
+            try { $sidStr = $m.SID.Value } catch { }
+            $name = [string]$m.Name
+            $src  = [string]$m.PrincipalSource
+            $sev = 'Info'; $why = 'Member of local Administrators'
+            if ($sidStr -match '-501$') {
+                $sev = 'Critical'; $why = 'Guest account is in Administrators'
+            }
+            elseif ($name -match '(?i)(^|\\)(Everyone|Authenticated Users|Users|Domain Users)$') {
+                $sev = 'Critical'; $why = 'Broad group is in Administrators'
+            }
+            elseif ($name -match '^S-1-') {
+                $sev = 'Warning'; $why = 'Orphaned / unresolvable SID in Administrators'
+            }
+            elseif ($sidStr -match '^S-1-5-21-.*-500$') {
+                $sev = 'Info'; $why = 'Built-in Administrator account'
+            }
+            elseif ($name -match '^(NT AUTHORITY|NT SERVICE)\\') {
+                $sev = 'Info'; $why = 'System principal'
+            }
+            elseif ($src -eq 'Local' -and [string]$m.ObjectClass -eq 'User') {
+                $sev = 'Warning'; $why = 'Additional LOCAL user in Administrators - verify it is expected'
+            }
+            Add-Finding $cat $sev 'Local Administrators member' $name ("$why; Class=$($m.ObjectClass); Source=$src") ("SID=$sidStr")
+        }
+        if ($members.Count -gt 3) {
+            Add-Finding $cat 'Warning' 'Local Administrators size' 'Administrators' ("$($members.Count) members (review for least privilege)")
+        }
+        elseif ($members.Count -eq 0) {
+            Add-Finding $cat 'Unknown' 'Local Administrators member' 'Administrators' 'Group enumeration returned no members'
+        }
+    }
+    else {
+        # Fallback: net localgroup <name> (equivalent of lusrmgr.msc -> Groups -> Administrators)
+        $grp = 'Administrators'
+        try {
+            $grp = ((New-Object Security.Principal.SecurityIdentifier($adminSid)).Translate([Security.Principal.NTAccount]).Value -split '\\')[-1]
+        } catch { }
+        $r = Invoke-Native -Exe 'net.exe' -Arguments @('localgroup', $grp)
+        $rows = Get-NetTableRows $r.Lines
+        if ($rows.Count -eq 0) {
+            Add-Finding $cat 'Unknown' 'Local Administrators member' $grp ("Could not enumerate: " + (($r.Lines | Select-Object -First 3) -join ' | '))
+        }
+        foreach ($row in $rows) {
+            $n = $row.Trim()
+            $sev = 'Info'; $why = 'Member of local Administrators (fallback net localgroup)'
+            if ($n -match '(?i)(^|\\)(guest|everyone|authenticated users|domain users|users)$') { $sev = 'Critical'; $why = 'Guest/broad principal in Administrators' }
+            elseif ($n -match '^S-1-') { $sev = 'Warning'; $why = 'Orphaned SID in Administrators' }
+            Add-Finding $cat $sev 'Local Administrators member' $n $why
+        }
+    }
+
+    # Local user hygiene
+    $users = @()
+    try {
+        $lu = @(Get-LocalUser -ErrorAction Stop)
+        foreach ($u in $lu) {
+            $users += [pscustomobject]@{
+                Name = [string]$u.Name; Enabled = [bool]$u.Enabled; PwdRequired = [bool]$u.PasswordRequired
+                Sid = $u.SID.Value; PwdLastSet = $u.PasswordLastSet; LastLogon = $u.LastLogon
+                NeverExpires = ($null -eq $u.PasswordExpires); Description = [string]$u.Description
+            }
+        }
+    }
+    catch {
+        try {
+            foreach ($u in @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction Stop)) {
+                $users += [pscustomobject]@{
+                    Name = [string]$u.Name; Enabled = (-not $u.Disabled); PwdRequired = [bool]$u.PasswordRequired
+                    Sid = [string]$u.SID; PwdLastSet = $null; LastLogon = $null
+                    NeverExpires = (-not [bool]$u.PasswordExpires); Description = [string]$u.Description
+                }
+            }
+        }
+        catch {
+            Add-Finding $cat 'Unknown' 'Local user enumeration' 'Local users' ("Failed: " + $_.Exception.Message)
+        }
+    }
+    foreach ($u in $users) {
+        $sev = 'OK'; $notes = New-Object System.Collections.Generic.List[string]
+        if ($u.Enabled) {
+            if ($u.Sid -match '-501$') { $sev = Get-MaxSeverity $sev 'Warning'; $notes.Add('Guest account is ENABLED') }
+            if ($u.Sid -match '-500$') { $sev = Get-MaxSeverity $sev 'Info'; $notes.Add('Built-in Administrator is enabled (consider disabling/renaming per policy)') }
+            if (-not $u.PwdRequired)   { $sev = Get-MaxSeverity $sev 'Warning'; $notes.Add('Password NOT required') }
+            if ($u.NeverExpires)       { $sev = Get-MaxSeverity $sev 'Info'; $notes.Add('Password never expires') }
+            if ($u.PwdLastSet -and $u.PwdLastSet -lt (Get-Date).AddDays(-365)) { $sev = Get-MaxSeverity $sev 'Info'; $notes.Add('Password older than 365 days') }
+        }
+        else { $notes.Add('Disabled') }
+        $ll = 'never/unknown'; if ($u.LastLogon) { $ll = $u.LastLogon.ToString('s') }
+        $pl = 'unknown'; if ($u.PwdLastSet) { $pl = $u.PwdLastSet.ToString('s') }
+        $detail = ("Enabled={0}; PasswordRequired={1}; PasswordLastSet={2}; LastLogon={3}; {4}" -f $u.Enabled, $u.PwdRequired, $pl, $ll, ($notes -join '; '))
+        Add-Finding $cat $sev 'Local user account' $u.Name $detail ("SID=$($u.Sid)")
+    }
+
+    # Interactive / RDP sessions (quser)
+    $q = Invoke-Native -Exe 'quser.exe'
+    if ($q.ExitCode -eq 0 -and $q.Lines.Count -gt 1) {
+        foreach ($line in ($q.Lines | Select-Object -Skip 1)) {
+            if ($line.Trim()) { Add-Finding $cat 'Info' 'Logged-on session (quser)' $line.Trim().Substring(0, [Math]::Min(60, $line.Trim().Length)) $line.Trim() }
+        }
+    }
+    else { Add-Finding $cat 'Info' 'Logged-on session (quser)' 'quser' 'No sessions listed or quser unavailable' }
+}
+
+# ----------------------------------------------------------------------------
+# Module: Files (System32) and Hidden files
+# ----------------------------------------------------------------------------
+function Get-BoundedFileList {
+    param([string]$Root, [switch]$Recurse, [int]$TimeoutSeconds = 60, [int]$MaxFiles = 300000)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Root)
+    $incomplete = $false; $errors = 0
+    while ($stack.Count -gt 0) {
+        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds -or $files.Count -ge $MaxFiles) { $incomplete = $true; break }
+        $dir = $stack.Pop()
+        try {
+            $di = New-Object System.IO.DirectoryInfo($dir)
+            foreach ($f in $di.EnumerateFiles()) { $files.Add($f) }
+            if ($Recurse) {
+                foreach ($d in $di.EnumerateDirectories()) {
+                    if (($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    $stack.Push($d.FullName)
+                }
+            }
+        }
+        catch { $errors++ }
+    }
+    return [pscustomobject]@{ Files = $files; Incomplete = $incomplete; Errors = $errors; Seconds = $sw.Elapsed.TotalSeconds }
+}
+
+function Get-HiddenItemsBounded {
+    param([string]$Root, [bool]$Recurse, [int]$TimeoutSeconds = 45)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $items = New-Object System.Collections.Generic.List[System.IO.FileSystemInfo]
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Root)
+    $incomplete = $false; $errors = 0
+    while ($stack.Count -gt 0) {
+        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds -or $items.Count -ge 50000) { $incomplete = $true; break }
+        $dir = $stack.Pop()
+        try {
+            $di = New-Object System.IO.DirectoryInfo($dir)
+            foreach ($i in $di.EnumerateFileSystemInfos()) {
+                $hidden  = (($i.Attributes -band [IO.FileAttributes]::Hidden) -ne 0)
+                $reparse = (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+                if ($hidden) { $items.Add($i) }
+                if ($Recurse -and ($i -is [System.IO.DirectoryInfo]) -and -not $reparse) { $stack.Push($i.FullName) }
+            }
+        }
+        catch { $errors++ }
+    }
+    return [pscustomobject]@{ Items = $items; Incomplete = $incomplete; Errors = $errors; Seconds = $sw.Elapsed.TotalSeconds }
+}
+
+function Invoke-FileModule {
+    $cat = 'Files'
+    $root = Join-Path $env:SystemRoot 'System32'
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        $root = Join-Path $env:SystemRoot 'Sysnative'
+        Add-Finding $cat 'Info' 'WOW64 note' 'Sysnative' '32-bit PowerShell on 64-bit Windows: scanning via Sysnative to reach the real System32. Prefer 64-bit PowerShell.'
+    }
+    $res = Get-BoundedFileList -Root $root -Recurse:$RecurseSystem32 -TimeoutSeconds $FileScanTimeoutSeconds
+    $scope = 'top level only'; if ($RecurseSystem32) { $scope = 'recursive' }
+    Add-Finding $cat 'Info' 'Scan scope' $root ("{0} files enumerated ({1}) in {2:N1}s; {3} folder error(s)" -f $res.Files.Count, $scope, $res.Seconds, $res.Errors)
+    if ($res.Incomplete) {
+        Add-Finding $cat 'Unknown' 'Scan incomplete' $root "Time box ($FileScanTimeoutSeconds s) or file cap reached - results are partial. Increase -FileScanTimeoutSeconds if needed."
+    }
+
+    $badExt = @('.dmp', '.ps1', '.bat', '.cmd', '.vbs', '.vbe', '.js', '.jse', '.hta', '.zip', '.7z', '.rar', '.iso', '.txt', '.log', '.csv', '.tmp', '.lnk')
+
+    # Large files
+    $thr = [int64]$LargeFileThresholdMB * 1MB
+    $large = @($res.Files | Where-Object { $_.Length -gt $thr } | Sort-Object Length -Descending)
+    $shown = 0
+    foreach ($f in $large) {
+        if ($shown -ge $MaxFileResults) { break }
+        $shown++
+        $ext = $f.Extension.ToLowerInvariant()
+        $sev = 'Info'; $why = 'Large file'
+        if ($badExt -contains $ext) { $sev = 'Warning'; $why = "Large '$ext' file is unusual in System32" }
+        Add-Finding $cat $sev ("Large file (>{0} MB)" -f $LargeFileThresholdMB) $f.FullName `
+            ("{0}; {1:N1} MB; Modified {2:s}; Created {3:s}" -f $why, ($f.Length / 1MB), $f.LastWriteTime, $f.CreationTime)
+    }
+    Add-Finding $cat 'Info' 'Large file summary' $root ("{0} file(s) over {1} MB; {2} listed" -f $large.Count, $LargeFileThresholdMB, $shown)
+
+    # Recent files
+    $cut = (Get-Date).AddDays(-$RecentDays)
+    $recent = @($res.Files | Where-Object { $_.LastWriteTime -ge $cut -or $_.CreationTime -ge $cut } | Sort-Object LastWriteTime -Descending)
+    $shown = 0; $sigChecks = 0
+    foreach ($f in $recent) {
+        if ($shown -ge $MaxFileResults) { break }
+        $shown++
+        $ext = $f.Extension.ToLowerInvariant()
+        $sev = 'Info'; $why = 'Recently changed'; $evid = ''
+        if ($badExt -contains $ext) { $sev = 'Warning'; $why = "Recently changed '$ext' file in System32" }
+        if ((-not $SkipHashes) -and ($f.Name -match $script:ExecExtRx) -and $sigChecks -lt 40) {
+            $sigChecks++
+            $sig = Get-SigSummary $f.FullName
+            $evid = "Signature=$($sig.Status); Signer=$($sig.Signer)"
+            switch -Regex ($sig.Status) {
+                '^Valid$'        { $why += '; signed (valid)' }
+                '^NotSigned$'    { $sev = 'Warning'; $why += '; NOT SIGNED' }
+                '^HashMismatch$' { $sev = 'Critical'; $why += '; signature HASH MISMATCH (file altered after signing)' }
+                '^(NotTrusted|UnknownError|Incompatible|NotSupportedFileFormat)$' { $sev = Get-MaxSeverity $sev 'Warning'; $why += "; signature status $($sig.Status)" }
+                default          { $sev = Get-MaxSeverity $sev 'Unknown'; $why += "; signature check: $($sig.Status)" }
+            }
+            if ($sev -in @('Warning', 'Critical')) { $evid += "; SHA256=" + (Get-Sha256Safe $f.FullName) }
+        }
+        Add-Finding $cat $sev ("Recent file (<= {0} d)" -f $RecentDays) $f.FullName `
+            ("{0}; {1:N1} KB; Modified {2:s}; Created {3:s}" -f $why, ($f.Length / 1KB), $f.LastWriteTime, $f.CreationTime) $evid
+    }
+    Add-Finding $cat 'Info' 'Recent file summary' $root ("{0} file(s) created/modified in last {1} day(s); {2} listed (patching legitimately touches System32 - correlate with update history)" -f $recent.Count, $RecentDays, $shown)
+}
+
+function Invoke-HiddenFileModule {
+    $cat = 'Hidden Files'
+    $targets = New-Object System.Collections.Generic.List[object]
+    if ($HiddenScanPath -and $HiddenScanPath.Count -gt 0) {
+        foreach ($p in $HiddenScanPath) { $targets.Add([pscustomobject]@{ Path = $p; Recurse = $true }) }
+    }
+    else {
+        $targets.Add([pscustomobject]@{ Path = (Join-Path $env:SystemRoot 'System32'); Recurse = $false })
+        $targets.Add([pscustomobject]@{ Path = $env:ProgramData; Recurse = $true })
+        $targets.Add([pscustomobject]@{ Path = (Join-Path $env:SystemDrive 'Users\Public'); Recurse = $true })
+        $targets.Add([pscustomobject]@{ Path = ($env:SystemDrive + '\'); Recurse = $false })
+        $targets.Add([pscustomobject]@{ Path = (Join-Path $env:SystemRoot 'Temp'); Recurse = $true })
+        $targets.Add([pscustomobject]@{ Path = $env:TEMP; Recurse = $true })
+        $targets.Add([pscustomobject]@{ Path = [Environment]::GetFolderPath('Startup'); Recurse = $true })
+        $targets.Add([pscustomobject]@{ Path = [Environment]::GetFolderPath('CommonStartup'); Recurse = $true })
+    }
+    $skipNames = @('desktop.ini', 'thumbs.db', '$recycle.bin', 'system volume information', 'pagefile.sys',
+                   'hiberfil.sys', 'swapfile.sys', 'config.msi', 'recovery', 'documents and settings')
+    $hashed = 0
+    foreach ($t in $targets) {
+        if (-not (Test-Path -LiteralPath $t.Path)) {
+            Add-Finding $cat 'Info' 'Hidden scan root' $t.Path 'Path does not exist - skipped'
+            continue
+        }
+        $r = Get-HiddenItemsBounded -Root $t.Path -Recurse $t.Recurse -TimeoutSeconds $HiddenScanTimeoutSeconds
+        $list = @($r.Items | Where-Object { $skipNames -notcontains $_.Name.ToLowerInvariant() })
+        $mode = 'top level'; if ($t.Recurse) { $mode = 'recursive' }
+        Add-Finding $cat 'Info' 'Hidden scan root' $t.Path ("{0} hidden item(s) after exclusions ({1}); {2:N1}s; {3} folder error(s)" -f $list.Count, $mode, $r.Seconds, $r.Errors)
+        if ($r.Incomplete) { Add-Finding $cat 'Unknown' 'Hidden scan incomplete' $t.Path "Time box ($HiddenScanTimeoutSeconds s) reached - partial results." }
+        $shown = 0
+        foreach ($i in ($list | Sort-Object LastWriteTime -Descending)) {
+            if ($shown -ge $MaxFileResults) { break }
+            $shown++
+            $isDir = ($i -is [System.IO.DirectoryInfo])
+            $sev = 'Info'; $why = 'Hidden item'; $evid = ''
+            $isSystem = (($i.Attributes -band [IO.FileAttributes]::System) -ne 0)
+            if (-not $isDir -and ($i.Name -match $script:ExecExtRx -or $i.Name -match $script:ScriptExtRx)) {
+                $sev = 'Warning'; $why = 'Hidden executable/script'
+                if (-not $isSystem) { $why += ' (Hidden only, not System-flagged)' }
+                if ((-not $SkipHashes) -and $hashed -lt 25) { $hashed++; $evid = 'SHA256=' + (Get-Sha256Safe $i.FullName) }
+            }
+            elseif ($isDir) { $why = 'Hidden folder' }
+            Add-Finding $cat $sev 'Hidden item' $i.FullName ("{0}; Attributes={1}; Modified {2:s}; Created {3:s}" -f $why, $i.Attributes, $i.LastWriteTime, $i.CreationTime) $evid
+        }
+    }
+}
+
+# ----------------------------------------------------------------------------
+# Module: Persistence (Run keys + Startup folders)
+# ----------------------------------------------------------------------------
+function Add-PersistenceFinding {
+    param([string]$Check, [string]$Subject, [string]$Command, [string]$Extra = '')
+    $cat = 'Persistence'
+    $exe = Get-ExePathFromCommand $Command
+    $sev = 'Info'; $why = New-Object System.Collections.Generic.List[string]
+    $risk = Get-CommandRisk -Command $Command -IncludeScriptHosts
+    if ($risk.Severity -eq 'Critical') { $sev = 'Critical'; $why.Add($risk.Reason) }
+    elseif ($risk.Severity -eq 'Warning') { $sev = 'Warning'; $why.Add($risk.Reason) }
+    if (Test-UserWritablePath $exe) { $sev = Get-MaxSeverity $sev 'Warning'; $why.Add('runs from a user-writable location') }
+    $evid = ''
+    $abs = ($exe -and ($exe -match '^[A-Za-z]:\\' -or $exe -match '^\\\\'))
+    if ($abs) {
+        $exists = Test-Path -LiteralPath $exe -ErrorAction SilentlyContinue
+        if (-not $exists) { $sev = Get-MaxSeverity $sev 'Unknown'; $why.Add('target file not found (dangling or access denied)') }
+        elseif ((-not $SkipHashes) -and ($exe -match $script:ExecExtRx) -and $script:SigBudget -lt 80) {
+            $script:SigBudget++
+            $sig = Get-SigSummary $exe
+            $evid = "Signature=$($sig.Status); Signer=$($sig.Signer); SHA256=" + (Get-Sha256Safe $exe)
+            if ($sig.Status -eq 'NotSigned') { $sev = Get-MaxSeverity $sev 'Warning'; $why.Add('unsigned binary') }
+            elseif ($sig.Status -eq 'HashMismatch') { $sev = 'Critical'; $why.Add('signature hash mismatch') }
+        }
+    }
+    $detail = $Command
+    if ($Extra) { $detail = "$Extra | $Command" }
+    if ($why.Count -gt 0) { $detail = "[" + ($why -join '; ') + "] " + $detail }
+    Add-Finding $cat $sev $Check $Subject $detail $evid
+}
+
+function Invoke-PersistenceModule {
+    $cat = 'Persistence'
+    $script:SigBudget = 0
+    $subs = @(
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnceEx',
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run',
+        'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run',
+        'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
+    )
+    $roots = New-Object System.Collections.Generic.List[object]
+    foreach ($s in $subs) { $roots.Add(@{ Scope = 'HKLM'; Path = "Registry::HKEY_LOCAL_MACHINE\$s" }) }
+    foreach ($s in $subs) { $roots.Add(@{ Scope = 'HKCU'; Path = "Registry::HKEY_CURRENT_USER\$s" }) }
+
+    $mySid = ''
+    try { $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { }
+    try {
+        foreach ($h in @(Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction Stop)) {
+            $sid = $h.PSChildName
+            if ($sid -match '^S-1-5-21-[\d-]+$' -and $sid -ne $mySid) {
+                foreach ($s in $subs) { $roots.Add(@{ Scope = "HKU\$sid"; Path = "Registry::HKEY_USERS\$sid\$s" }) }
+            }
+        }
+    }
+    catch { Add-Finding $cat 'Unknown' 'Other loaded user hives' 'HKEY_USERS' ("Could not enumerate: " + $_.Exception.Message) }
+
+    $valueCount = 0
+    foreach ($r in $roots) {
+        if (-not (Test-Path -LiteralPath $r.Path -ErrorAction SilentlyContinue)) { continue }
+        $keys = @()
+        $keys += @(Get-Item -LiteralPath $r.Path -ErrorAction SilentlyContinue)
+        $keys += @(Get-ChildItem -LiteralPath $r.Path -Recurse -ErrorAction SilentlyContinue)
+        foreach ($k in $keys) {
+            if ($null -eq $k) { continue }
+            $names = @()
+            try { $names = @($k.GetValueNames()) } catch { continue }
+            foreach ($vn in $names) {
+                $data = $null
+                try { $data = $k.GetValue($vn, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } catch { }
+                if ($data -is [array]) { $data = ($data | ForEach-Object { "$_" }) -join ' ' }
+                $display = $vn; if ([string]::IsNullOrEmpty($vn)) { $display = '(Default)' }
+                $valueCount++
+                $keyPath = ($k.Name -replace '^HKEY_LOCAL_MACHINE', 'HKLM' -replace '^HKEY_CURRENT_USER', 'HKCU' -replace '^HKEY_USERS', 'HKU')
+                Add-PersistenceFinding -Check ("Registry autorun ({0})" -f $r.Scope) -Subject ("$keyPath\$display") -Command ([string]$data)
+            }
+        }
+    }
+    if ($valueCount -eq 0) { Add-Finding $cat 'OK' 'Registry autorun' 'Run/RunOnce/RunOnceEx' 'No autorun values found in the inspected keys' }
+
+    # Startup folders
+    $dirs = New-Object System.Collections.Generic.List[object]
+    $dirs.Add(@{ Scope = 'Current User'; Path = [Environment]::GetFolderPath('Startup') })
+    $dirs.Add(@{ Scope = 'All Users'; Path = [Environment]::GetFolderPath('CommonStartup') })
+    try {
+        $myProfile = $env:USERPROFILE
+        foreach ($pd in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemDrive 'Users') -Directory -Force -ErrorAction Stop)) {
+            if ($pd.FullName -ieq $myProfile) { continue }
+            if ($pd.Name -in @('Public', 'Default', 'Default User', 'All Users')) { continue }
+            $dirs.Add(@{ Scope = "User: $($pd.Name)"; Path = (Join-Path $pd.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup') })
+        }
+    }
+    catch { Add-Finding $cat 'Unknown' 'Other user Startup folders' 'C:\Users' ("Could not enumerate: " + $_.Exception.Message) }
+
+    $wsh = $null
+    try { $wsh = New-Object -ComObject WScript.Shell } catch { }
+    foreach ($d in $dirs) {
+        if (-not (Test-Path -LiteralPath $d.Path -ErrorAction SilentlyContinue)) { continue }
+        $items = @(Get-ChildItem -LiteralPath $d.Path -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })
+        if ($items.Count -eq 0) { Add-Finding $cat 'OK' ("Startup folder ({0})" -f $d.Scope) $d.Path 'Empty'; continue }
+        foreach ($f in $items) {
+            $cmd = $f.FullName
+            $extra = "{0:N1} KB; Modified {1:s}; Attributes={2}" -f ($f.Length / 1KB), $f.LastWriteTime, $f.Attributes
+            if ($f.Extension -ieq '.lnk' -and $wsh) {
+                try {
+                    $lnk = $wsh.CreateShortcut($f.FullName)
+                    $cmd = ("{0} {1}" -f $lnk.TargetPath, $lnk.Arguments).Trim()
+                    $extra = "Shortcut -> " + $extra
+                } catch { }
+            }
+            elseif ($f.Name -match $script:ScriptExtRx -or $f.Name -match $script:ExecExtRx) {
+                $extra = "Script/binary placed directly in Startup | " + $extra
+            }
+            Add-PersistenceFinding -Check ("Startup folder item ({0})" -f $d.Scope) -Subject $f.FullName -Command $cmd -Extra $extra
+        }
+    }
+}
+
+# ----------------------------------------------------------------------------
+# Module: Processes
+# ----------------------------------------------------------------------------
+function Invoke-ProcessModule {
+    $cat = 'Processes'
+    $procs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
+    $map = @{}
+    foreach ($p in $procs) { $map[[int]$p.ProcessId] = $p }
+    $script:ProcMap = $map
+    $sysRoot = $env:SystemRoot
+    $expected = @{
+        'smss.exe'     = "$sysRoot\System32\smss.exe"
+        'csrss.exe'    = "$sysRoot\System32\csrss.exe"
+        'wininit.exe'  = "$sysRoot\System32\wininit.exe"
+        'services.exe' = "$sysRoot\System32\services.exe"
+        'lsass.exe'    = "$sysRoot\System32\lsass.exe"
+        'winlogon.exe' = "$sysRoot\System32\winlogon.exe"
+        'svchost.exe'  = "$sysRoot\System32\svchost.exe"
+        'spoolsv.exe'  = "$sysRoot\System32\spoolsv.exe"
+        'explorer.exe' = "$sysRoot\explorer.exe"
+    }
+    $pseudo = @('system idle process', 'system', 'registry', 'memory compression', 'secure system', 'vmmem')
+    $lookalikeRx = '(?i)^(svch0st|scvhost|svhosts?|lsasss?|isass|csrs|csrsss|expl0rer|explore|winlog0n|servcies|svchost32|lsm32)\.exe$'
+    $officeRx = '(?i)^(winword|excel|powerpnt|outlook|onenote|msaccess|acrord32|acrobat)\.exe$'
+    $hostRx   = '(?i)^(cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)\.exe$'
+    $hashCache = @{}
+    $script:HashBudget = 0
+
+    foreach ($p in ($procs | Sort-Object Name, ProcessId)) {
+        $name = [string]$p.Name; $lname = $name.ToLowerInvariant()
+        $procId = [int]$p.ProcessId; $ppid = [int]$p.ParentProcessId
+        $path = [string]$p.ExecutablePath; $cmd = [string]$p.CommandLine
+        $parentName = "(exited/unknown: $ppid)"
+        if ($map.ContainsKey($ppid)) { $parentName = [string]$map[$ppid].Name }
+        $sev = 'OK'; $why = New-Object System.Collections.Generic.List[string]
+
+        if ($pseudo -contains $lname -or $procId -eq 0 -or $procId -eq 4) {
+            # kernel pseudo-processes: nothing to verify
+        }
+        elseif ([string]::IsNullOrWhiteSpace($path)) {
+            $sev = 'Unknown'; $why.Add('image path not available (protected process or insufficient privileges)')
+        }
+        else {
+            if ($expected.ContainsKey($lname) -and ($path -ine $expected[$lname])) {
+                $sev = 'Critical'; $why.Add("possible masquerade: $name running from unexpected path (expected $($expected[$lname]))")
+            }
+            if (Test-UserWritablePath $path) { $sev = Get-MaxSeverity $sev 'Warning'; $why.Add('runs from a user-writable location') }
+        }
+        if ($name -match $lookalikeRx) { $sev = 'Critical'; $why.Add('name resembles a core Windows process (look-alike)') }
+        if ($lname -eq 'svchost.exe' -and $cmd -and ($cmd -notmatch '\s-k\s')) { $sev = Get-MaxSeverity $sev 'Warning'; $why.Add('svchost without -k service group') }
+        if ($lname -eq 'svchost.exe' -and $map.ContainsKey($ppid) -and ([string]$map[$ppid].Name).ToLowerInvariant() -ne 'services.exe') {
+            $sev = Get-MaxSeverity $sev 'Warning'; $why.Add("svchost parent is $parentName (expected services.exe)")
+        }
+        if ($lname -eq 'lsass.exe' -and $map.ContainsKey($ppid) -and ([string]$map[$ppid].Name).ToLowerInvariant() -ne 'wininit.exe') {
+            $sev = Get-MaxSeverity $sev 'Warning'; $why.Add("lsass parent is $parentName (expected wininit.exe)")
+        }
+        if ($name -match $hostRx -and $parentName -match $officeRx) {
+            $sev = 'Critical'; $why.Add("script host / LOLBin spawned by $parentName")
+        }
+        $risk = Get-CommandRisk -Command $cmd
+        if ($risk.Severity -eq 'Critical') { $sev = 'Critical'; $why.Add($risk.Reason) }
+
+        $owner = ''
+        try {
+            $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction Stop
+            if ($o.ReturnValue -eq 0) { $owner = "$($o.Domain)\$($o.User)" }
+        } catch { }
+
+        $sha = ''
+        if ((-not $SkipHashes) -and $path -and (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue)) {
+            if ($hashCache.ContainsKey($path)) { $sha = $hashCache[$path] }
+            elseif ($script:HashBudget -lt 300) { $script:HashBudget++; $sha = Get-Sha256Safe $path; $hashCache[$path] = $sha }
+        }
+        $started = ''
+        if ($p.CreationDate) { $started = ([datetime]$p.CreationDate).ToString('s') }
+        $detail = "Path={0}; User={1}; Started={2}; Parent={3} ({4}); Cmd={5}" -f $path, $owner, $started, $parentName, $ppid, $cmd
+        if ($why.Count -gt 0) { $detail = "[" + ($why -join '; ') + "] " + $detail }
+        $evid = "PID=$procId"; if ($sha) { $evid += "; SHA256=$sha" }
+        Add-Finding $cat $sev 'Running process' ("{0} (PID {1})" -f $name, $procId) $detail $evid
+    }
+    Add-Finding $cat 'Info' 'Process count' 'Win32_Process' ("{0} processes at collection time" -f $procs.Count)
+}
+
+# ----------------------------------------------------------------------------
+# Module: Services
+# ----------------------------------------------------------------------------
+function Invoke-ServiceModule {
+    $cat = 'Services'
+    $svcs = @(Get-CimInstance -ClassName Win32_Service -ErrorAction Stop)
+    $shellRx = '(?i)^(cmd|powershell|pwsh|mshta|wscript|cscript|rundll32|regsvr32)\.exe$'
+    $sigChecked = 0
+    foreach ($s in ($svcs | Sort-Object Name)) {
+        $path = [string]$s.PathName
+        $exe = Get-ExePathFromCommand $path
+        $sev = 'OK'; $why = New-Object System.Collections.Generic.List[string]; $evid = ''
+
+        if ([string]::IsNullOrWhiteSpace($path)) {
+            $sev = 'Unknown'; $why.Add('no PathName')
+        }
+        else {
+            $risk = Get-CommandRisk -Command $path -IncludeScriptHosts
+            if ($risk.Severity -eq 'Critical') { $sev = 'Critical'; $why.Add($risk.Reason) }
+            if ($exe -and ([IO.Path]::GetFileName($exe) -match $shellRx)) {
+                $sev = 'Critical'; $why.Add('service binary is a shell / script host / LOLBin (typical of remote-exec and persistence tooling)')
+            }
+            $expanded = [Environment]::ExpandEnvironmentVariables($path.Trim())
+            if (-not $expanded.StartsWith('"') -and $expanded -match '(?i)^[A-Za-z]:\\[^"]*\s[^"]*?\.exe') {
+                $beforeExe = ($expanded -split '(?i)\.exe')[0]
+                if ($beforeExe -match '\s') { $sev = Get-MaxSeverity $sev 'Warning'; $why.Add('unquoted service path with spaces (privilege-escalation risk)') }
+            }
+            if (Test-UserWritablePath $exe) { $sev = Get-MaxSeverity $sev 'Warning'; $why.Add('binary in user-writable location') }
+            if ($s.Name -match '(?i)^(PSEXESVC|csexec|RemCom|WinExeSvc|paexec)') { $sev = Get-MaxSeverity $sev 'Warning'; $why.Add('name matches remote-execution service tooling') }
+            $abs = ($exe -and $exe -match '^[A-Za-z]:\\')
+            if ($abs) {
+                if (-not (Test-Path -LiteralPath $exe -ErrorAction SilentlyContinue)) {
+                    $sev = Get-MaxSeverity $sev 'Unknown'; $why.Add('binary not found (dangling service or access denied)')
+                }
+                elseif ((-not $SkipHashes) -and ($exe -notmatch ('(?i)^' + [regex]::Escape($env:SystemRoot) + '\\')) -and $sigChecked -lt 80 -and $exe -match $script:ExecExtRx) {
+                    $sigChecked++
+                    $sig = Get-SigSummary $exe
+                    $evid = "Signature=$($sig.Status); Signer=$($sig.Signer); SHA256=" + (Get-Sha256Safe $exe)
+                    if ($sig.Status -eq 'NotSigned') { $sev = Get-MaxSeverity $sev 'Warning'; $why.Add('non-Windows binary is unsigned') }
+                    elseif ($sig.Status -eq 'HashMismatch') { $sev = 'Critical'; $why.Add('signature hash mismatch') }
+                }
+            }
+        }
+        $detail = "State={0}; StartMode={1}; Account={2}; Display='{3}'; Path={4}" -f $s.State, $s.StartMode, $s.StartName, $s.DisplayName, $path
+        if ($why.Count -gt 0) { $detail = "[" + ($why -join '; ') + "] " + $detail }
+        Add-Finding $cat $sev 'Service' $s.Name $detail $evid
+    }
+    Add-Finding $cat 'Info' 'Service count' 'Win32_Service' ("{0} services (kernel drivers are not covered - use Autoruns 'Drivers' tab)" -f $svcs.Count)
+}
+
+# ----------------------------------------------------------------------------
+# Module: Network (shares, sessions, NetBIOS, ports)
+# ----------------------------------------------------------------------------
+function Get-ConnectionSnapshot {
+    $rows = New-Object System.Collections.Generic.List[object]
+    $ok = $false
+    try {
+        foreach ($c in @(Get-NetTCPConnection -ErrorAction Stop)) {
+            $state = [string]$c.State
+            $rows.Add([pscustomobject]@{ Proto = 'TCP'; LocalAddr = [string]$c.LocalAddress; LocalPort = [int]$c.LocalPort
+                RemoteAddr = [string]$c.RemoteAddress; RemotePort = [int]$c.RemotePort; State = $state; ProcId = [int]$c.OwningProcess })
+        }
+        foreach ($u in @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue)) {
+            $rows.Add([pscustomobject]@{ Proto = 'UDP'; LocalAddr = [string]$u.LocalAddress; LocalPort = [int]$u.LocalPort
+                RemoteAddr = ''; RemotePort = 0; State = 'Listen'; ProcId = [int]$u.OwningProcess })
+        }
+        $ok = $true
+    }
+    catch { $rows.Clear() }
+    if (-not $ok) {
+        # Fallback: netstat -ano (locale-neutral parsing by position)
+        $n = Invoke-Native -Exe 'NETSTAT.EXE' -Arguments @('-ano')
+        foreach ($line in $n.Lines) {
+            $t = @($line.Trim() -split '\s+')
+            if ($t.Count -lt 4) { continue }
+            if ($t[0] -ne 'TCP' -and $t[0] -ne 'UDP') { continue }
+            $split = {
+                param($a)
+                $i = $a.LastIndexOf(':')
+                if ($i -lt 0) { return @($a, 0) }
+                return @($a.Substring(0, $i).Trim('[', ']'), [int]($a.Substring($i + 1) -replace '\D', '0'))
+            }
+            $l = & $split $t[1]
+            if ($t[0] -eq 'TCP' -and $t.Count -ge 5) {
+                $r = & $split $t[2]
+                $state = 'Other'
+                if ($r[1] -eq 0) { $state = 'Listen' } elseif ($t[3] -match '(?i)^ESTAB') { $state = 'Established' }
+                $rows.Add([pscustomobject]@{ Proto = 'TCP'; LocalAddr = $l[0]; LocalPort = $l[1]; RemoteAddr = $r[0]; RemotePort = $r[1]; State = $state; ProcId = [int]($t[4] -replace '\D', '0') })
+            }
+            elseif ($t[0] -eq 'UDP') {
+                $rows.Add([pscustomobject]@{ Proto = 'UDP'; LocalAddr = $l[0]; LocalPort = $l[1]; RemoteAddr = ''; RemotePort = 0; State = 'Listen'; ProcId = [int]($t[$t.Count - 1] -replace '\D', '0') })
+            }
+        }
+    }
+    return $rows
+}
+
+function Invoke-NetworkModule {
+    $cat = 'Network'
+    $elevated = $script:IsElevated
+
+    # --- Shares ---
+    try {
+        $shares = @(Get-CimInstance -ClassName Win32_Share -ErrorAction Stop)
+        foreach ($sh in $shares) {
+            $n = [string]$sh.Name
+            $isDefault = ($n -match '^[A-Za-z]\$$' -or @('ADMIN$', 'IPC$', 'print$') -contains $n)
+            $sev = 'OK'; $why = 'Default administrative/system share'
+            if (-not $isDefault) { $sev = 'Warning'; $why = 'Non-default share - verify business need and permissions' }
+            $evid = ''
+            if (-not $isDefault) {
+                try {
+                    $acl = @(Get-SmbShareAccess -Name $n -ErrorAction Stop)
+                    $evid = 'ShareACL: ' + (($acl | ForEach-Object { "$($_.AccountName)=$($_.AccessRight)" }) -join '; ')
+                    if ($acl | Where-Object { $_.AccountName -match '(?i)(^|\\)(Everyone|Anonymous Logon)$' -and $_.AccessRight -match 'Full|Change' }) {
+                        $sev = 'Critical'; $why = 'Share grants Everyone/Anonymous Change or Full access'
+                    }
+                } catch { $evid = 'Share ACL unavailable (requires elevation / SMB cmdlets)' }
+                if (Test-UserWritablePath ([string]$sh.Path)) { $sev = Get-MaxSeverity $sev 'Warning' }
+            }
+            Add-Finding $cat $sev 'SMB share (local)' $n ("{0}; Path={1}; Remark={2}" -f $why, $sh.Path, $sh.Description) $evid
+        }
+    }
+    catch { Add-Finding $cat 'Unknown' 'SMB share (local)' 'Win32_Share' ("Failed: " + $_.Exception.Message) }
+
+    # --- Inbound sessions (net session) ---
+    $ns = Invoke-Native -Exe 'net.exe' -Arguments @('session')
+    if ($ns.ExitCode -ne 0 -and -not $elevated) {
+        Add-Finding $cat 'Unknown' 'Inbound SMB sessions (net session)' 'net session' 'Requires elevation - not collected in a non-elevated run'
+    }
+    else {
+        $rows = Get-NetTableRows $ns.Lines
+        if ($rows.Count -eq 0) { Add-Finding $cat 'Info' 'Inbound SMB sessions (net session)' 'net session' 'No inbound sessions listed' }
+        foreach ($r in $rows) { Add-Finding $cat 'Info' 'Inbound SMB session' $r.Trim().Substring(0, [Math]::Min(80, $r.Trim().Length)) $r.Trim() }
+    }
+
+    # --- Outbound connections (net use) ---
+    $nu = Invoke-Native -Exe 'net.exe' -Arguments @('use')
+    $rows = Get-NetTableRows $nu.Lines
+    if ($rows.Count -eq 0) { Add-Finding $cat 'Info' 'Mapped / outbound connections (net use)' 'net use' 'No mapped drives or connections' }
+    foreach ($r in $rows) {
+        $sev = 'Info'; $why = 'Mapped resource'
+        if ($r -match '\\\\\d{1,3}(\.\d{1,3}){3}\\' -or $r -match '(?i)\\\\[^\\]+\\(ADMIN\$|C\$|IPC\$)') { $sev = 'Warning'; $why = 'Connection to IP address or administrative share - verify' }
+        Add-Finding $cat $sev 'Mapped / outbound connection (net use)' $r.Trim().Substring(0, [Math]::Min(80, $r.Trim().Length)) ("$why | " + $r.Trim())
+    }
+
+    # --- NetBIOS ---
+    try {
+        foreach ($nic in @(Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -ErrorAction Stop)) {
+            $opt = [int]$nic.TcpipNetbiosOptions
+            $txt = switch ($opt) { 0 { 'Default (DHCP-controlled)' } 1 { 'ENABLED' } 2 { 'Disabled' } default { "Unknown($opt)" } }
+            $sev = 'Info'
+            if ($opt -eq 1) { $sev = 'Warning' } elseif ($opt -eq 2) { $sev = 'OK' }
+            Add-Finding $cat $sev 'NetBIOS over TCP/IP' $nic.Description ("Setting: $txt; IP: " + (($nic.IPAddress | Where-Object { $_ }) -join ', '))
+        }
+    }
+    catch { Add-Finding $cat 'Unknown' 'NetBIOS over TCP/IP' 'Win32_NetworkAdapterConfiguration' ("Failed: " + $_.Exception.Message) }
+
+    foreach ($nb in @(@('-n', 'NetBIOS local name table (nbtstat -n)'), @('-c', 'NetBIOS remote name cache (nbtstat -c)'), @('-S', 'NetBIOS sessions (nbtstat -S)'))) {
+        $res = Invoke-Native -Exe 'nbtstat.exe' -Arguments @($nb[0])
+        $text = (($res.Lines | Where-Object { $_ -and $_.Trim() }) -join "`n")
+        Add-Finding $cat 'Info' $nb[1] 'nbtstat' $text
+    }
+
+    # --- TCP/UDP snapshot ---
+    $riskyListen = @(21, 23, 512, 513, 514, 4444, 5555, 5900, 6667, 31337)
+    $adminSurface = @(22, 135, 139, 445, 3389, 5985, 5986)
+    $conns = @(Get-ConnectionSnapshot)
+    if ($conns.Count -eq 0) { Add-Finding $cat 'Unknown' 'TCP/UDP snapshot' 'connections' 'No data returned by Get-NetTCPConnection or netstat' }
+    $listen = @($conns | Where-Object { $_.State -match '(?i)^Listen' } | Sort-Object Proto, LocalPort)
+    $shown = 0
+    foreach ($c in $listen) {
+        if ($shown -ge 300) { break }
+        $shown++
+        $pi = Get-ProcInfoByPid $c.ProcId
+        $loop = ($c.LocalAddr -match '^(127\.|::1$)')
+        $sev = 'Info'; $why = 'Listener'
+        if ($loop) { $why = 'Loopback-only listener' }
+        elseif ($c.Proto -eq 'TCP' -and $riskyListen -contains $c.LocalPort) { $sev = 'Warning'; $why = 'Listening on a cleartext / commonly abused port' }
+        elseif ($c.Proto -eq 'TCP' -and $adminSurface -contains $c.LocalPort) { $why = 'Remote-administration / file-sharing surface' }
+        if ((-not $loop) -and (Test-UserWritablePath $pi.Path)) { $sev = Get-MaxSeverity $sev 'Warning'; $why += '; owner process runs from a user-writable path' }
+        Add-Finding $cat $sev ("{0} listener" -f $c.Proto) ("{0}:{1}" -f $c.LocalAddr, $c.LocalPort) ("{0}; Process={1} (PID {2}); Path={3}" -f $why, $pi.Name, $c.ProcId, $pi.Path)
+    }
+    $est = @($conns | Where-Object { $_.Proto -eq 'TCP' -and $_.State -match '(?i)^Estab' } | Sort-Object RemoteAddr)
+    $shown = 0
+    foreach ($c in $est) {
+        if ($shown -ge 300) { break }
+        $shown++
+        $pi = Get-ProcInfoByPid $c.ProcId
+        $sev = 'Info'; $why = 'Established connection'
+        if (-not (Test-PrivateOrLocalIP $c.RemoteAddr)) {
+            $why = 'Established to public address'
+            if (Test-UserWritablePath $pi.Path) { $sev = 'Warning'; $why += ' by a process in a user-writable path' }
+        }
+        Add-Finding $cat $sev 'TCP established' ("{0}:{1} -> {2}:{3}" -f $c.LocalAddr, $c.LocalPort, $c.RemoteAddr, $c.RemotePort) ("{0}; Process={1} (PID {2}); Path={3}" -f $why, $pi.Name, $c.ProcId, $pi.Path)
+    }
+    Add-Finding $cat 'Info' 'Connection summary' 'snapshot' ("{0} listeners, {1} established TCP (no DNS lookups performed - IPs only, by design)" -f $listen.Count, $est.Count)
+}
+
+# ----------------------------------------------------------------------------
+# Module: Audit readiness
+# ----------------------------------------------------------------------------
+function Invoke-AuditReadinessModule {
+    $cat = 'Audit Readiness'
+    $script:AuditState = @{}
+    $targets = [ordered]@{
+        '{0CCE922B-69AE-11D9-BED3-505054503030}' = 'Audit Process Creation (Event 4688)'
+        '{0CCE9211-69AE-11D9-BED3-505054503030}' = 'Audit Security System Extension (Event 4697)'
+        '{0CCE9227-69AE-11D9-BED3-505054503030}' = 'Audit Other Object Access Events (Event 4698 scheduled tasks)'
+        '{0CCE921E-69AE-11D9-BED3-505054503030}' = 'Audit Registry (Event 4657; also needs SACLs on the keys)'
+    }
+    $r = Invoke-Native -Exe 'auditpol.exe' -Arguments @('/get', '/category:*', '/r')
+    $parsed = $false
+    if ($r.ExitCode -eq 0) {
+        $csvLines = @($r.Lines | Where-Object { $_ -match ',' })
+        if ($csvLines.Count -gt 1) {
+            $rows = $csvLines | ConvertFrom-Csv -Header 'Machine', 'Target', 'Subcategory', 'GUID', 'Inclusion', 'Exclusion'
+            foreach ($row in $rows) {
+                if ($row.GUID -match '^\{[0-9A-Fa-f-]+\}$') { $script:AuditState[$row.GUID.ToUpper()] = [string]$row.Inclusion; $parsed = $true }
+            }
+        }
+    }
+    if (-not $parsed) {
+        $msg = 'auditpol could not be read'
+        if (-not $script:IsElevated) { $msg = 'auditpol requires elevation - audit policy state unknown' }
+        Add-Finding $cat 'Unknown' 'Advanced audit policy' 'auditpol /get' $msg
+    }
+    else {
+        foreach ($g in $targets.Keys) {
+            $setting = $script:AuditState[$g]
+            if ($null -eq $setting) { Add-Finding $cat 'Unknown' $targets[$g] $g 'Subcategory not reported'; continue }
+            if ($setting -match '(?i)no auditing') {
+                Add-Finding $cat 'Warning' $targets[$g] $setting 'Auditing is OFF: the related events will NOT be generated (investigation blind spot)'
+            }
+            elseif ($setting -match '(?i)success|failure') {
+                Add-Finding $cat 'OK' $targets[$g] $setting 'Auditing enabled'
+            }
+            else { Add-Finding $cat 'Info' $targets[$g] $setting 'Setting could not be classified (localized text?) - verify with auditpol' }
+        }
+    }
+
+    # 4688 command-line capture
+    try {
+        $p = Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' -ErrorAction Stop
+        if ($p.ProcessCreationIncludeCmdLine_Enabled -eq 1) { $script:CmdLineAudit = $true }
+        else { $script:CmdLineAudit = $false }
+    }
+    catch { $script:CmdLineAudit = $false }
+    if ($script:CmdLineAudit) { Add-Finding $cat 'OK' 'Command line in 4688' 'ProcessCreationIncludeCmdLine_Enabled' 'Enabled' }
+    else { Add-Finding $cat 'Warning' 'Command line in 4688' 'ProcessCreationIncludeCmdLine_Enabled' 'Not enabled: 4688 events will not contain command lines even if process-creation auditing is on' }
+
+    # Log configuration
+    foreach ($ln in @('Security', 'System', 'Application')) {
+        try {
+            $l = Get-WinEvent -ListLog $ln -ErrorAction Stop
+            $mb = [Math]::Round($l.MaximumSizeInBytes / 1MB, 1)
+            $sev = 'OK'; $why = ''
+            if (-not $l.IsEnabled) { $sev = 'Critical'; $why = 'LOG IS DISABLED. ' }
+            elseif ($ln -eq 'Security' -and $mb -lt 64) { $sev = 'Warning'; $why = 'Security log under 64 MB may roll over quickly on busy hosts. ' }
+            Add-Finding $cat $sev "Event log: $ln" $ln ("{0}Enabled={1}; Mode={2}; MaxSize={3} MB; Records={4}" -f $why, $l.IsEnabled, $l.LogMode, $mb, $l.RecordCount)
+        }
+        catch { Add-Finding $cat 'Unknown' "Event log: $ln" $ln ("Cannot read log configuration: " + $_.Exception.Message) }
+    }
+}
+
+# ----------------------------------------------------------------------------
+# Module: Event logs
+# ----------------------------------------------------------------------------
+function Get-EventsSafe {
+    param([string]$LogName, [int[]]$Id, [datetime]$Since, [int]$Max, [string]$ProviderName)
+    $filter = @{ LogName = $LogName; Id = $Id; StartTime = $Since }
+    if ($ProviderName) { $filter['ProviderName'] = $ProviderName }
+    try {
+        $ev = @(Get-WinEvent -FilterHashtable $filter -MaxEvents $Max -ErrorAction Stop)
+        return [pscustomobject]@{ Status = 'OK'; Events = $ev; Error = '' }
+    }
+    catch {
+        $msg = $_.Exception.Message
+        $fq = [string]$_.FullyQualifiedErrorId
+        if ($fq -like 'NoMatchingEventsFound*' -or $msg -like 'No events were found*') {
+            return [pscustomobject]@{ Status = 'NoEvents'; Events = @(); Error = '' }
+        }
+        if ($_.Exception -is [System.UnauthorizedAccessException] -or $msg -match '(?i)unauthorized|access is denied|privilege') {
+            return [pscustomobject]@{ Status = 'AccessDenied'; Events = @(); Error = $msg }
+        }
+        return [pscustomobject]@{ Status = 'Error'; Events = @(); Error = $msg }
+    }
+}
+
+function Get-EventDataMap {
+    param($EventRecord)
+    $map = @{}
+    try {
+        $xml = [xml]$EventRecord.ToXml()
+        foreach ($d in @($xml.Event.EventData.Data)) {
+            if ($d -and $d.Name) { $map[[string]$d.Name] = [string]$d.'#text' }
+        }
+    }
+    catch { }
+    return $map
+}
+
+function Add-EventStatusFinding {
+    param([string]$Id, [string]$LogName, $Result, [string]$AuditGuid = '')
+    $cat = 'Event Logs'
+    switch ($Result.Status) {
+        'AccessDenied' {
+            Add-Finding $cat 'Unknown' "Event $Id ($LogName)" $LogName "Cannot read the $LogName log (requires elevation or Event Log Readers membership). Not collected." $Result.Error
+        }
+        'Error' {
+            Add-Finding $cat 'Unknown' "Event $Id ($LogName)" $LogName ("Query failed: " + $Result.Error)
+        }
+        'NoEvents' {
+            if ($AuditGuid -and $script:AuditState.ContainsKey($AuditGuid) -and ($script:AuditState[$AuditGuid] -match '(?i)no auditing')) {
+                Add-Finding $cat 'Warning' "Event $Id ($LogName)" $LogName "No events in the last $EventLookbackDays day(s) AND the matching audit policy is OFF - absence of events is NOT evidence of absence of activity."
+            }
+            elseif ($AuditGuid -and $script:AuditState.Count -eq 0) {
+                Add-Finding $cat 'Unknown' "Event $Id ($LogName)" $LogName "No events in the last $EventLookbackDays day(s); audit policy state could not be read, so this may be a blind spot."
+            }
+            else {
+                Add-Finding $cat 'Info' "Event $Id ($LogName)" $LogName "No matching events in the last $EventLookbackDays day(s)."
+            }
+        }
+    }
+}
+
+function Invoke-EventLogModule {
+    $cat = 'Event Logs'
+    $since = (Get-Date).AddDays(-$EventLookbackDays)
+    $guid4688 = '{0CCE922B-69AE-11D9-BED3-505054503030}'
+    $guid4697 = '{0CCE9211-69AE-11D9-BED3-505054503030}'
+    $guid4698 = '{0CCE9227-69AE-11D9-BED3-505054503030}'
+    $guid4657 = '{0CCE921E-69AE-11D9-BED3-505054503030}'
+
+    # --- 4688 process creation (only suspicious events listed) ---
+    $res = Get-EventsSafe -LogName 'Security' -Id @(4688) -Since $since -Max $MaxProcessCreationEvents
+    if ($res.Status -ne 'OK') { Add-EventStatusFinding '4688' 'Security' $res $guid4688 }
+    else {
+        $flagged = 0; $withCmd = 0
+        $officeRx = '(?i)\\(winword|excel|powerpnt|outlook|onenote|acrord32|acrobat)\.exe$'
+        $hostRx = '(?i)\\(cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)\.exe$'
+        foreach ($e in $res.Events) {
+            $m = Get-EventDataMap $e
+            $cl = [string]$m['CommandLine']; $np = [string]$m['NewProcessName']; $pp = [string]$m['ParentProcessName']
+            if ($cl) { $withCmd++ }
+            $sev = 'OK'; $why = New-Object System.Collections.Generic.List[string]
+            $risk = Get-CommandRisk -Command $cl
+            if ($risk.Severity -eq 'Critical') { $sev = 'Critical'; $why.Add($risk.Reason) }
+            if ($pp -match $officeRx -and $np -match $hostRx) { $sev = 'Critical'; $why.Add('Office/PDF application spawned a script host / LOLBin') }
+            if (Test-UserWritablePath $np) { $sev = Get-MaxSeverity $sev 'Warning'; $why.Add('new process image in a user-writable path') }
+            if ($sev -ne 'OK') {
+                $flagged++
+                Add-Finding $cat $sev 'Event 4688 process creation' ("{0} | {1}" -f $e.TimeCreated.ToString('s'), $np) `
+                    ("[{0}] User={1}\{2}; Parent={3}; Cmd={4}" -f ($why -join '; '), $m['SubjectDomainName'], $m['SubjectUserName'], $pp, $cl) ("RecordId=$($e.RecordId)")
+            }
+        }
+        $note = "{0} event(s) inspected (cap {1}); {2} flagged; {3} carried a command line." -f $res.Events.Count, $MaxProcessCreationEvents, $flagged, $withCmd
+        $sev = 'Info'
+        if ($res.Events.Count -gt 0 -and $withCmd -eq 0) { $sev = 'Warning'; $note += ' No command lines recorded - enable "Include command line in process creation events".' }
+        Add-Finding $cat $sev 'Event 4688 summary' 'Security' $note
+    }
+
+    # --- 4697 service installed ---
+    $res = Get-EventsSafe -LogName 'Security' -Id @(4697) -Since $since -Max $MaxEventsPerId
+    if ($res.Status -ne 'OK') { Add-EventStatusFinding '4697' 'Security' $res $guid4697 }
+    else {
+        foreach ($e in $res.Events) {
+            $m = Get-EventDataMap $e
+            $file = [string]$m['ServiceFileName']
+            $sev = 'Warning'; $why = 'Service installed (verify change record)'
+            if ((Get-CommandRisk -Command $file).Severity -eq 'Critical' -or $file -match '(?i)(%COMSPEC%|\\cmd\.exe|powershell)') { $sev = 'Critical'; $why = 'Service installed with shell / encoded command line' }
+            elseif (Test-UserWritablePath $file) { $why = 'Service installed from a user-writable path' }
+            Add-Finding $cat $sev 'Event 4697 service installed' ("{0} | {1}" -f $e.TimeCreated.ToString('s'), $m['ServiceName']) `
+                ("{0}; File={1}; Type={2}; StartType={3}; Account={4}; By={5}\{6}" -f $why, $file, $m['ServiceType'], $m['ServiceStartType'], $m['ServiceAccount'], $m['SubjectDomainName'], $m['SubjectUserName']) ("RecordId=$($e.RecordId)")
+        }
+        Add-Finding $cat 'Info' 'Event 4697 summary' 'Security' ("{0} event(s) in last {1} day(s)" -f $res.Events.Count, $EventLookbackDays)
+    }
+
+    # --- 4698 scheduled task created ---
+    $res = Get-EventsSafe -LogName 'Security' -Id @(4698) -Since $since -Max $MaxEventsPerId
+    if ($res.Status -ne 'OK') { Add-EventStatusFinding '4698' 'Security' $res $guid4698 }
+    else {
+        foreach ($e in $res.Events) {
+            $m = Get-EventDataMap $e
+            $tc = [string]$m['TaskContent']
+            $c1 = [regex]::Match($tc, '(?s)<Command>(.*?)</Command>').Groups[1].Value
+            $a1 = [regex]::Match($tc, '(?s)<Arguments>(.*?)</Arguments>').Groups[1].Value
+            $full = ("$c1 $a1").Trim()
+            $risk = Get-CommandRisk -Command $full -IncludeScriptHosts
+            $sev = 'Warning'; $why = 'Scheduled task created (verify change record)'
+            if ($risk.Severity -eq 'Critical') { $sev = 'Critical'; $why = $risk.Reason }
+            elseif ($risk.Severity -eq 'Warning') { $why = $risk.Reason }
+            Add-Finding $cat $sev 'Event 4698 scheduled task created' ("{0} | {1}" -f $e.TimeCreated.ToString('s'), $m['TaskName']) `
+                ("{0}; Action={1}; By={2}\{3}" -f $why, $full, $m['SubjectDomainName'], $m['SubjectUserName']) ("RecordId=$($e.RecordId)")
+        }
+        Add-Finding $cat 'Info' 'Event 4698 summary' 'Security' ("{0} event(s) in last {1} day(s)" -f $res.Events.Count, $EventLookbackDays)
+    }
+
+    # --- 4657 registry value modified ---
+    $res = Get-EventsSafe -LogName 'Security' -Id @(4657) -Since $since -Max $MaxEventsPerId
+    if ($res.Status -ne 'OK') { Add-EventStatusFinding '4657' 'Security' $res $guid4657 }
+    else {
+        $hotRx = '(?i)(\\CurrentVersion\\Run|\\RunOnce|\\Services\\|Image File Execution Options|\\Winlogon|AppInit_DLLs|\\Policies\\Explorer\\Run|\\Schedule\\TaskCache|\\Windows Defender\\|\\Policies\\Microsoft\\Windows Defender)'
+        foreach ($e in $res.Events) {
+            $m = Get-EventDataMap $e
+            $sev = 'Info'; $why = 'Registry value modified'
+            if ($m['ObjectName'] -match $hotRx) { $sev = 'Warning'; $why = 'Registry value modified in a persistence / security-control location' }
+            Add-Finding $cat $sev 'Event 4657 registry value modified' ("{0} | {1}" -f $e.TimeCreated.ToString('s'), $m['ObjectName']) `
+                ("{0}; Value={1}; Old={2}; New={3}; Process={4}; By={5}\{6}" -f $why, $m['ObjectValueName'], $m['OldValue'], $m['NewValue'], $m['ProcessName'], $m['SubjectDomainName'], $m['SubjectUserName']) ("RecordId=$($e.RecordId)")
+        }
+        Add-Finding $cat 'Info' 'Event 4657 summary' 'Security' ("{0} event(s) in last {1} day(s) (only keys with a SACL generate 4657)" -f $res.Events.Count, $EventLookbackDays)
+    }
+
+    # --- 7034 / 7035 / 7036 / 7040 Service Control Manager ---
+    foreach ($id in 7034, 7035, 7036, 7040) {
+        $max = $MaxEventsPerId
+        if ($id -eq 7036) { $max = [Math]::Min($MaxEventsPerId, 200) }
+        $res = Get-EventsSafe -LogName 'System' -Id @($id) -Since $since -Max $max -ProviderName 'Service Control Manager'
+        if ($res.Status -ne 'OK') { Add-EventStatusFinding ([string]$id) 'System' $res; continue }
+        $listCap = 25; if ($id -ne 7036 -and $id -ne 7035) { $listCap = $MaxEventsPerId }
+        $n = 0
+        foreach ($e in $res.Events) {
+            if ($n -ge $listCap) { break }
+            $n++
+            $m = Get-EventDataMap $e
+            $msg = ([string]$e.Message); if ($msg.Length -gt 300) { $msg = $msg.Substring(0, 300) }
+            $sev = 'Info'; $why = 'Service state/control event'
+            if ($id -eq 7034) { $sev = 'Warning'; $why = 'Service terminated unexpectedly (crash / possible tampering)' }
+            if ($id -eq 7040) {
+                $sev = 'Warning'; $why = 'Service start type changed'
+                if ($msg -match '(?i)(defender|antivirus|antimalware|event log|firewall|security center|security health|sense|shadow copy)' -and $msg -match '(?i)disabled') {
+                    $sev = 'Critical'; $why = 'Security-related service set to DISABLED (English-message heuristic)'
+                }
+            }
+            Add-Finding $cat $sev "Event $id (Service Control Manager)" ("{0} | {1}" -f $e.TimeCreated.ToString('s'), $m['param1']) ("{0}; {1}" -f $why, $msg) ("RecordId=$($e.RecordId)")
+        }
+        $extra = ''; if ($res.Events.Count -gt $listCap) { $extra = "; listing capped at $listCap (full counts in this summary only)" }
+        Add-Finding $cat 'Info' "Event $id summary" 'System' ("{0} event(s) pulled in last {1} day(s){2}" -f $res.Events.Count, $EventLookbackDays, $extra)
+    }
+
+    # --- 1001 (WER / BugCheck) ---
+    foreach ($ln in @('Application', 'System')) {
+        $res = Get-EventsSafe -LogName $ln -Id @(1001) -Since $since -Max $MaxEventsPerId
+        if ($res.Status -ne 'OK') { Add-EventStatusFinding '1001' $ln $res; continue }
+        foreach ($e in $res.Events) {
+            $msg = ([string]$e.Message); if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
+            $msg = ($msg -replace '\s+', ' ')
+            $sev = 'Info'; $why = 'Windows Error Reporting record'
+            if ($e.ProviderName -match '(?i)SystemErrorReporting|BugCheck') { $sev = 'Warning'; $why = 'BugCheck (blue screen) record' }
+            elseif ($msg -match '(?i)(lsass|svchost|winlogon|csrss|services\.exe)') { $sev = 'Warning'; $why = 'Crash report for a core Windows process (possible injection/dump attempt)' }
+            Add-Finding $cat $sev "Event 1001 ($ln)" ("{0} | {1}" -f $e.TimeCreated.ToString('s'), $e.ProviderName) ("{0}; {1}" -f $why, $msg) ("RecordId=$($e.RecordId)")
+        }
+        Add-Finding $cat 'Info' "Event 1001 summary ($ln)" $ln ("{0} event(s) in last {1} day(s)" -f $res.Events.Count, $EventLookbackDays)
+    }
+
+    # --- Log-clearing indicators (extra, high value) ---
+    $res = Get-EventsSafe -LogName 'Security' -Id @(1102) -Since $since -Max 25
+    if ($res.Status -eq 'OK') {
+        foreach ($e in $res.Events) { Add-Finding $cat 'Critical' 'Event 1102 Security log cleared' $e.TimeCreated.ToString('s') 'The Security audit log was cleared. Treat as possible anti-forensics until explained.' ("RecordId=$($e.RecordId)") }
+    }
+    elseif ($res.Status -ne 'NoEvents') { Add-EventStatusFinding '1102' 'Security' $res }
+    else { Add-Finding $cat 'OK' 'Event 1102 Security log cleared' 'Security' "No log-clear events in the last $EventLookbackDays day(s)" }
+    $res = Get-EventsSafe -LogName 'System' -Id @(104) -Since $since -Max 25 -ProviderName 'Microsoft-Windows-Eventlog'
+    if ($res.Status -eq 'OK') {
+        foreach ($e in $res.Events) { Add-Finding $cat 'Critical' 'Event 104 log cleared' $e.TimeCreated.ToString('s') 'An event log was cleared (System log record 104).' ("RecordId=$($e.RecordId)") }
+    }
+    elseif ($res.Status -ne 'NoEvents') { Add-EventStatusFinding '104' 'System' $res }
+    else { Add-Finding $cat 'OK' 'Event 104 log cleared' 'System' "No log-clear events in the last $EventLookbackDays day(s)" }
+}
+
+# ----------------------------------------------------------------------------
+# Reporting
+# ----------------------------------------------------------------------------
+function Get-SeverityCounts {
+    param($Findings)
+    $c = [ordered]@{ Critical = 0; Warning = 0; Unknown = 0; OK = 0; Info = 0 }
+    foreach ($f in $Findings) { $c[$f.Severity] = [int]$c[$f.Severity] + 1 }
+    return $c
+}
+
+function Protect-CsvCell {
+    param([string]$Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -match '^[=+\-@\t\r]') { return "'" + $Value }
+    return $Value
+}
+
+function Get-CaveatList {
+    return @(
+        'ELEVATION: Non-elevated runs cannot read the Security log, auditpol, net session, share ACLs or protected process paths. Those items are reported as Unknown, never as OK. Re-run from an elevated PowerShell for full coverage.',
+        'AUDIT POLICY DEPENDENCIES: 4688 (Audit Process Creation; command lines also need the "Include command line in process creation events" policy), 4697 (Audit Security System Extension), 4698 (Audit Other Object Access Events), 4657 (Audit Registry plus a SACL on the monitored keys). Without them these events do not exist - an empty result is a blind spot, not a clean bill of health. Service Control Manager events 7034/7035/7036/7040 are logged to the System log by default. Event 1001 covers Windows Error Reporting (Application) and BugCheck (System) records.',
+        'LOG LIMITS: Logs roll over. Short retention, cleared logs (1102 / 104) or attacker-disabled auditing reduce what can be seen. Ship logs centrally (SIEM / WEF) rather than relying on a live snapshot.',
+        'HEURISTICS: Severity ratings are triage hints (path, signature, command-line patterns), not verdicts. Expect false positives (updaters in AppData, patch-day System32 changes) and false negatives (living-off-the-land activity from trusted paths).',
+        'OLDER ROOTKIT TOOLS: Tools such as Sysinternals Rootkit Revealer (last updated 2006; cross-view registry/file comparison) target an older threat model, are not maintained for modern 64-bit Windows with Kernel Patch Protection, and cannot see in-memory, firmware or hypervisor-level tampering. A live user-mode snapshot like this one is also blind to a kernel-level rootkit. Prefer modern telemetry (EDR, Sysmon/ETW, Defender for Endpoint, centralized Windows event forwarding) and memory/disk forensics on a suspect host.',
+        'SCOPE: One point-in-time, read-only snapshot. File scanning is time-boxed and limited to System32 (and optional hidden-scan roots). Kernel drivers, WMI persistence, COM hijacks, scheduled tasks and browser extensions are not covered - use Autoruns for those.',
+        'OPSEC: Output contains usernames, command lines, hashes, IPs and paths. Treat it as sensitive evidence; store it on trusted media and do not publish it.'
+    )
+}
+
+function New-HtmlReport {
+    param($Findings, $Counts, [string]$Path, [string]$ScopeText, [double]$ElapsedSeconds)
+    $sb = New-Object System.Text.StringBuilder
+    $css = @'
+:root{--bg:#f4f6f9;--card:#fff;--ink:#1d2733;--mut:#5d6b7a;--line:#dfe5ec;--navy:#14233a;
+--crit:#c62828;--warn:#e65100;--unk:#6a1b9a;--ok:#2e7d32;--info:#1565c0}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 "Segoe UI",Arial,sans-serif}
+header.banner{background:var(--navy);color:#fff;padding:22px 28px}
+header.banner h1{margin:0 0 4px;font-size:22px;font-weight:600}
+header.banner .sub{color:#aab8c8;font-size:12px}
+.meta{display:flex;flex-wrap:wrap;gap:12px;margin-top:16px}
+.meta div{background:#1d3150;border-radius:6px;padding:8px 14px;min-width:180px}
+.meta .k{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#9fb1c6}
+.meta .v{font-size:15px;font-weight:600;word-break:break-all}
+.scope-limited{background:#e65100}
+.counts{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
+.chip{border-radius:6px;padding:8px 16px;color:#fff;min-width:110px;text-align:center}
+.chip .n{font-size:24px;font-weight:700;display:block}
+.chip .l{font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+.c-Critical{background:var(--crit)}.c-Warning{background:var(--warn)}.c-Unknown{background:var(--unk)}
+.c-OK{background:var(--ok)}.c-Info{background:var(--info)}
+main{padding:20px 28px;max-width:1500px;margin:0 auto}
+nav.toc{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin-bottom:18px}
+nav.toc a{display:inline-block;margin:3px 12px 3px 0;color:var(--info);text-decoration:none;font-weight:600}
+nav.toc a:hover{text-decoration:underline}
+section.cat{background:var(--card);border:1px solid var(--line);border-radius:8px;margin-bottom:22px;overflow:hidden}
+section.cat h2{margin:0;padding:12px 16px;font-size:16px;background:#eef2f7;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.mini .badge{margin-left:4px}
+.tablewrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:900px}
+th{background:#f7f9fb;text-align:left;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:7px 10px;border-bottom:1px solid #eef1f5;vertical-align:top}
+td.mono{font-family:Consolas,"Courier New",monospace;font-size:12px}
+td.wrap{word-break:break-word;overflow-wrap:anywhere}
+tr.row-Critical td:first-child{border-left:4px solid var(--crit)}
+tr.row-Warning td:first-child{border-left:4px solid var(--warn)}
+tr.row-Unknown td:first-child{border-left:4px solid var(--unk)}
+tr.row-Info td:first-child{border-left:4px solid var(--info)}
+tr.row-OK td:first-child{border-left:4px solid var(--ok)}
+tr:hover td{background:#fafcff}
+.badge{display:inline-block;border-radius:10px;padding:2px 9px;font-size:11px;font-weight:700;color:#fff;white-space:nowrap}
+.b-Critical{background:var(--crit)}.b-Warning{background:var(--warn)}.b-Unknown{background:var(--unk)}
+.b-OK{background:var(--ok)}.b-Info{background:var(--info)}
+details.box{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin-bottom:18px}
+details.box summary{cursor:pointer;font-weight:600}
+details.box li{margin:6px 0}
+footer{color:var(--mut);font-size:12px;text-align:center;padding:20px}
+@media print{header.banner{-webkit-print-color-adjust:exact;print-color-adjust:exact}.tablewrap{overflow:visible}table{min-width:0}}
+'@
+    $total = $Findings.Count
+    [void]$sb.AppendLine('<!DOCTYPE html>')
+    [void]$sb.AppendLine('<html lang="en"><head><meta charset="utf-8">')
+    [void]$sb.AppendLine('<meta name="viewport" content="width=device-width,initial-scale=1">')
+    [void]$sb.AppendLine(('<title>WinTriage - {0} - {1}</title>' -f (HE $script:Computer), (HE $script:Stamp)))
+    [void]$sb.AppendLine('<style>' + $css + '</style></head><body>')
+
+    # Banner
+    [void]$sb.AppendLine('<header class="banner">')
+    [void]$sb.AppendLine('<h1>Windows Host Triage Report</h1>')
+    [void]$sb.AppendLine(('<div class="sub">{0} v{1} - read-only live triage - offline report (no external resources)</div>' -f (HE $script:ToolName), (HE $script:ToolVersion)))
+    $scopeClass = ''; if (-not $script:IsElevated) { $scopeClass = ' scope-limited' }
+    [void]$sb.AppendLine('<div class="meta">')
+    [void]$sb.AppendLine(('<div><div class="k">Computer Name</div><div class="v">{0}</div></div>' -f (HE $script:Computer)))
+    [void]$sb.AppendLine(('<div><div class="k">Timestamp</div><div class="v">{0}</div></div>' -f (HE ($script:StartTime.ToString('yyyy-MM-dd HH:mm:ss zzz')))))
+    [void]$sb.AppendLine(('<div class="{0}"><div class="k">Execution Scope</div><div class="v">{1}</div></div>' -f ('x' + $scopeClass).Substring(1), (HE $ScopeText)))
+    [void]$sb.AppendLine(('<div><div class="k">Findings / Runtime</div><div class="v">{0} / {1:N0}s</div></div>' -f $total, $ElapsedSeconds))
+    [void]$sb.AppendLine('</div>')
+    [void]$sb.AppendLine('<div class="counts">')
+    foreach ($s in $script:SeverityList) {
+        [void]$sb.AppendLine(('<div class="chip c-{0}"><span class="n">{1}</span><span class="l">{0}</span></div>' -f $s, $Counts[$s]))
+    }
+    [void]$sb.AppendLine('</div></header><main>')
+
+    # TOC
+    $cats = New-Object System.Collections.Generic.List[string]
+    foreach ($c in $script:CategoryOrder) { if (@($Findings | Where-Object { $_.Category -eq $c }).Count -gt 0) { $cats.Add($c) } }
+    foreach ($c in @($Findings | Select-Object -ExpandProperty Category -Unique)) { if (-not $cats.Contains($c)) { $cats.Add($c) } }
+    [void]$sb.AppendLine('<nav class="toc">Jump to: ')
+    foreach ($c in $cats) {
+        $anchor = ($c -replace '[^A-Za-z0-9]+', '-')
+        $cnt = @($Findings | Where-Object { $_.Category -eq $c }).Count
+        [void]$sb.AppendLine(('<a href="#{0}">{1} ({2})</a>' -f (HE $anchor), (HE $c), $cnt))
+    }
+    [void]$sb.AppendLine('</nav>')
+
+    # Caveats (top, collapsed-open)
+    [void]$sb.AppendLine('<details class="box" open><summary>Read first: caveats and limits of this snapshot</summary><ul>')
+    foreach ($cv in (Get-CaveatList)) { [void]$sb.AppendLine('<li>' + (HE $cv) + '</li>') }
+    [void]$sb.AppendLine('</ul></details>')
+
+    # Category tables
+    foreach ($c in $cats) {
+        $anchor = ($c -replace '[^A-Za-z0-9]+', '-')
+        $rows = @($Findings | Where-Object { $_.Category -eq $c } |
+            Sort-Object @{ Expression = { $script:SeverityOrder[$_.Severity] } }, Check, Subject)
+        [void]$sb.AppendLine(('<section class="cat" id="{0}"><h2><span>{1}</span><span class="mini">' -f (HE $anchor), (HE $c)))
+        foreach ($s in $script:SeverityList) {
+            $n = @($rows | Where-Object { $_.Severity -eq $s }).Count
+            if ($n -gt 0) { [void]$sb.AppendLine(('<span class="badge b-{0}">{0} {1}</span>' -f $s, $n)) }
+        }
+        [void]$sb.AppendLine('</span></h2><div class="tablewrap"><table>')
+        [void]$sb.AppendLine('<thead><tr><th style="width:90px">Status</th><th style="width:210px">Check</th><th style="width:26%">Subject</th><th>Detail</th><th style="width:22%">Evidence</th></tr></thead><tbody>')
+        foreach ($f in $rows) {
+            $sev = [string]$f.Severity
+            $detail = Limit-Text ([string]$f.Detail) 1500
+            [void]$sb.AppendLine(('<tr class="row-{0}"><td><span class="badge b-{0}">{1}</span></td><td>{2}</td><td class="mono wrap">{3}</td><td class="mono wrap">{4}</td><td class="mono wrap">{5}</td></tr>' -f
+                (HE $sev), (HE $sev), (HE $f.Check), (HE $f.Subject), (HEBr $detail), (HE $f.Evidence)))
+        }
+        [void]$sb.AppendLine('</tbody></table></div></section>')
+    }
+
+    # Parameters used
+    [void]$sb.AppendLine('<details class="box"><summary>Run parameters</summary><ul>')
+    $pl = [ordered]@{
+        OutputPath = $script:OutputFull; LargeFileThresholdMB = $LargeFileThresholdMB; RecentDays = $RecentDays
+        EventLookbackDays = $EventLookbackDays; MaxEventsPerId = $MaxEventsPerId; MaxProcessCreationEvents = $MaxProcessCreationEvents
+        MaxFileResults = $MaxFileResults; FileScanTimeoutSeconds = $FileScanTimeoutSeconds; RecurseSystem32 = [bool]$RecurseSystem32
+        IncludeHiddenScan = [bool]$IncludeHiddenScan; SkipFileScan = [bool]$SkipFileScan; SkipEventLogs = [bool]$SkipEventLogs; SkipHashes = [bool]$SkipHashes
+    }
+    foreach ($k in $pl.Keys) { [void]$sb.AppendLine(('<li><b>{0}</b>: {1}</li>' -f (HE $k), (HE $pl[$k]))) }
+    [void]$sb.AppendLine('</ul></details>')
+    [void]$sb.AppendLine(('<footer>Generated {0} UTC by {1} v{2}. Contains sensitive host data - handle as evidence.</footer>' -f (HE ((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss'))), (HE $script:ToolName), (HE $script:ToolVersion)))
+    [void]$sb.AppendLine('</main></body></html>')
+    [IO.File]::WriteAllText($Path, $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+}
+
+function New-TextSummary {
+    param($Sorted, $Counts, [string]$Path, [string]$ScopeText, [double]$ElapsedSeconds, [string[]]$OutFiles)
+    $t = New-Object System.Collections.Generic.List[string]
+    $t.Add('=' * 78)
+    $t.Add("WINDOWS HOST TRIAGE SUMMARY  ($($script:ToolName) v$($script:ToolVersion))")
+    $t.Add('=' * 78)
+    $t.Add("Computer Name : $($script:Computer)")
+    $t.Add("Timestamp     : $($script:StartTime.ToString('yyyy-MM-dd HH:mm:ss zzz'))  (UTC $($script:StartTime.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')))")
+    $t.Add("Exec. Scope   : $ScopeText")
+    $t.Add("Runtime       : {0:N0}s" -f $ElapsedSeconds)
+    $t.Add('Counts        : ' + (($script:SeverityList | ForEach-Object { "$_=$($Counts[$_])" }) -join '  '))
+    $t.Add('')
+    foreach ($sev in @('Critical', 'Warning', 'Unknown')) {
+        $items = @($Sorted | Where-Object { $_.Severity -eq $sev })
+        $t.Add(('-' * 78))
+        $t.Add("$($sev.ToUpper()) ($($items.Count))")
+        $t.Add(('-' * 78))
+        if ($items.Count -eq 0) { $t.Add('  (none)') }
+        $limit = 150; $n = 0
+        foreach ($i in $items) {
+            if ($n -ge $limit) { $t.Add("  ... $($items.Count - $limit) more - see CSV/JSON/HTML"); break }
+            $n++
+            $d = ([string]$i.Detail -replace '\s+', ' '); if ($d.Length -gt 220) { $d = $d.Substring(0, 220) + '...' }
+            $t.Add(("  [{0}] {1} :: {2}" -f $i.Category, $i.Check, $i.Subject))
+            $t.Add("      $d")
+        }
+        $t.Add('')
+    }
+    $t.Add('CAVEATS')
+    $t.Add(('-' * 78))
+    foreach ($c in (Get-CaveatList)) { $t.Add(' * ' + $c) }
+    $t.Add('')
+    $t.Add('OUTPUT FILES')
+    foreach ($f in $OutFiles) { $t.Add('  ' + $f) }
+    [IO.File]::WriteAllLines($Path, $t.ToArray(), (New-Object System.Text.UTF8Encoding($true)))
+}
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+$script:IsElevated = Test-Elevated
+$scopeText = 'Non-Elevated (limited visibility)'
+if ($script:IsElevated) { $scopeText = 'Elevated (Administrator)' }
+
+Write-Host ''
+Write-Host ("{0} v{1} - READ-ONLY host triage" -f $script:ToolName, $script:ToolVersion) -ForegroundColor White
+Write-Host ("Host: {0}   Scope: {1}" -f $script:Computer, $scopeText)
+if (-not $script:IsElevated) {
+    Write-Host 'WARNING: not elevated. Security log, auditpol, net session and some process data will be reported as Unknown.' -ForegroundColor Yellow
+}
+
+$script:OutputFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+try {
+    if (-not (Test-Path -LiteralPath $script:OutputFull)) { [void](New-Item -ItemType Directory -Path $script:OutputFull -Force -ErrorAction Stop) }
+}
+catch {
+    Write-Host ("Cannot create output folder '{0}': {1}" -f $script:OutputFull, $_.Exception.Message) -ForegroundColor Red
+    exit 2
+}
+
+Invoke-Module 'Accounts'    { Invoke-AccountsModule }
+if (-not $SkipFileScan) {
+    Invoke-Module 'Files'   { Invoke-FileModule }
+    if ($IncludeHiddenScan) { Invoke-Module 'Hidden Files' { Invoke-HiddenFileModule } }
+}
+Invoke-Module 'Persistence' { Invoke-PersistenceModule }
+Invoke-Module 'Processes'   { Invoke-ProcessModule }
+Invoke-Module 'Services'    { Invoke-ServiceModule }
+Invoke-Module 'Network'     { Invoke-NetworkModule }
+if (-not $SkipEventLogs) {
+    Invoke-Module 'Audit Readiness' { Invoke-AuditReadinessModule }
+    Invoke-Module 'Event Logs'      { Invoke-EventLogModule }
+}
+
+# Per-category "nothing found" markers are not needed; severity counts come from findings.
+$elapsed = ((Get-Date) - $script:StartTime).TotalSeconds
+$sorted = @($script:Findings | Sort-Object @{ Expression = { $script:SeverityOrder[$_.Severity] } }, Category, Check, Subject)
+$counts = Get-SeverityCounts $sorted
+
+$base = "WinTriage_{0}_{1}" -f $script:Computer, $script:Stamp
+$csvPath  = Join-Path $script:OutputFull ($base + '.csv')
+$jsonPath = Join-Path $script:OutputFull ($base + '.json')
+$txtPath  = Join-Path $script:OutputFull ($base + '.txt')
+$htmlPath = Join-Path $script:OutputFull ($base + '.html')
+$manPath  = Join-Path $script:OutputFull ($base + '.sha256.txt')
+
+Write-Host '[*] Writing reports ...' -ForegroundColor Cyan
+try {
+    $csvRows = foreach ($f in $sorted) {
+        [pscustomobject][ordered]@{
+            Category = (Protect-CsvCell $f.Category); Severity = $f.Severity; Check = (Protect-CsvCell $f.Check)
+            Subject = (Protect-CsvCell $f.Subject); Detail = (Protect-CsvCell $f.Detail)
+            Evidence = (Protect-CsvCell $f.Evidence); Collected = $f.Collected
+        }
+    }
+    $csvRows | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8
+
+    $jsonObj = [ordered]@{
+        Tool = $script:ToolName; Version = $script:ToolVersion; ComputerName = $script:Computer
+        TimestampLocal = $script:StartTime.ToString('o'); TimestampUtc = $script:StartTime.ToUniversalTime().ToString('o')
+        Elevated = $script:IsElevated; ExecutionScope = $scopeText; RuntimeSeconds = [Math]::Round($elapsed, 1)
+        SeverityCounts = $counts
+        Parameters = [ordered]@{
+            LargeFileThresholdMB = $LargeFileThresholdMB; RecentDays = $RecentDays; EventLookbackDays = $EventLookbackDays
+            MaxEventsPerId = $MaxEventsPerId; MaxProcessCreationEvents = $MaxProcessCreationEvents; MaxFileResults = $MaxFileResults
+            FileScanTimeoutSeconds = $FileScanTimeoutSeconds; RecurseSystem32 = [bool]$RecurseSystem32
+            IncludeHiddenScan = [bool]$IncludeHiddenScan; SkipFileScan = [bool]$SkipFileScan
+            SkipEventLogs = [bool]$SkipEventLogs; SkipHashes = [bool]$SkipHashes
+        }
+        Caveats = (Get-CaveatList)
+        Findings = @($sorted)
+    }
+    ($jsonObj | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $jsonPath -Encoding UTF8
+
+    New-HtmlReport -Findings $sorted -Counts $counts -Path $htmlPath -ScopeText $scopeText -ElapsedSeconds $elapsed
+    New-TextSummary -Sorted $sorted -Counts $counts -Path $txtPath -ScopeText $scopeText -ElapsedSeconds $elapsed -OutFiles @($csvPath, $jsonPath, $htmlPath, $txtPath, $manPath)
+
+    # Integrity manifest for chain of custody
+    $manLines = foreach ($f in @($csvPath, $jsonPath, $htmlPath, $txtPath)) {
+        "{0}  {1}" -f (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash, (Split-Path -Leaf $f)
+    }
+    Set-Content -LiteralPath $manPath -Value $manLines -Encoding ASCII
+}
+catch {
+    Write-Host ("Failed while writing reports: {0}" -f $_.Exception.Message) -ForegroundColor Red
+    exit 3
+}
+
+Write-Host ''
+Write-Host ('Counts: ' + (($script:SeverityList | ForEach-Object { "$_=$($counts[$_])" }) -join '  ')) -ForegroundColor White
+Write-Host 'Output:' -ForegroundColor Green
+foreach ($f in @($htmlPath, $csvPath, $jsonPath, $txtPath, $manPath)) { Write-Host ("  " + $f) }
+Write-Host ''
+Write-Host 'Reminder: reports contain sensitive host data. Store on trusted media and do not publish.' -ForegroundColor Yellow
